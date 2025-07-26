@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "Audit Tracker with React frontend and Express backend",
   "scripts": {
-    "build": "cd frontend && npm ci && npm run build",
+    "build": "cd frontend && npm run build",
     "start": "cd backend && npm start",
     "dev:frontend": "cd frontend && npm run dev",
     "dev:backend": "cd backend && npm start",
