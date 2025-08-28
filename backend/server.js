@@ -1,8 +1,10 @@
+require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
 const axios = require('axios');
 const path = require('path');
+const basicAuth = require('express-basic-auth'); // <-- added
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -10,6 +12,18 @@ const ACCOUNTS_FILE = path.join(__dirname, 'account_data.json');
 
 app.use(cors());
 app.use(express.json());
+
+// Basic Auth Middleware - only for non-API routes
+const basicAuthMiddleware = basicAuth({
+  users: {
+    [process.env.BASIC_USER || 'admin']: process.env.BASIC_PASS || 'changeme'
+  },
+  challenge: true,
+  realm: 'Audit Tracker',
+  unauthorizedResponse: (req) => 'Unauthorized: Please provide valid credentials'
+});
+
+
 
 // Load account data
 function loadAccountData() {
@@ -350,16 +364,36 @@ app.get('/api/accounts', (req, res) => {
   res.json(loadAccountData());
 });
 
-app.use(express.static(path.join(__dirname, '../frontend/dist'))); // or 'build' for CRA
-
-// Handle root path
-app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, '../frontend/dist', 'index.html'));
+// Debug endpoint to check auth config (remove after testing)
+app.get('/debug-auth', (req, res) => {
+  res.json({
+    user: process.env.BASIC_USER || 'not set',
+    passLength: process.env.BASIC_PASS ? process.env.BASIC_PASS.length : 0,
+    hasPass: !!process.env.BASIC_PASS
+  });
 });
 
-// Handle all other paths for client-side routing
-app.get(/^\/(?!api).*/, (req, res) => {
-  res.sendFile(path.join(__dirname, '../frontend/dist', 'index.html'));
+// Logout endpoint - clears browser auth and redirects
+app.get('/logout-redirect', (req, res) => {
+  res.status(401).set('WWW-Authenticate', 'Basic realm="Audit Tracker"').send('Logged out');
+});
+
+// Auth check endpoint with basic auth
+app.get('/auth-check', basicAuthMiddleware, (req, res) => {
+  // Redirect back to frontend after successful auth
+  const redirectUrl = req.query.redirect || process.env.FRONTEND_URL || 'http://localhost:5173';
+  const urlWithAuth = new URL(redirectUrl);
+  urlWithAuth.searchParams.set('auth', 'success');
+  res.redirect(urlWithAuth.toString());
+});
+
+// Simple API status endpoint
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Audit Tracker API is running',
+    status: 'healthy',
+    timestamp: new Date().toISOString()
+  });
 });
 
 app.listen(PORT, () => {
