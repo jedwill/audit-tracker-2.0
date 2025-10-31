@@ -3,7 +3,7 @@ import Dashboard from './components/Dashboard';
 import './App.css';
 
 function App() {
-  const [accounts, setAccounts] = useState({});
+  const [accounts, setAccounts] = useState([]);
   const [form, setForm] = useState({ name: '', key: '' });
   const [alert, setAlert] = useState(null);
   const [search, setSearch] = useState('');
@@ -29,7 +29,12 @@ function App() {
       const res = await fetch('/api/accounts');
       if (!res.ok) throw new Error(`Failed to fetch accounts: ${res.status}`);
       const json = await res.json();
-      setAccounts(json);
+      const accountNames = Array.isArray(json.accounts)
+        ? json.accounts
+        : json.accounts && typeof json.accounts === 'object'
+          ? Object.keys(json.accounts)
+          : [];
+      setAccounts(accountNames);
     } catch (err) {
       setError(`Error loading accounts: ${err.message}`);
       console.error('Failed to fetch accounts:', err);
@@ -87,12 +92,6 @@ function App() {
       return;
     }
 
-    const used = Object.entries(accounts).filter(([n, k]) => k === form.key && n !== form.name);
-    if (used.length) {
-      setAlert({ type: 'error', msg: `API key already used by: ${used[0][0]}` });
-      return;
-    }
-
     setLoading(prev => ({ ...prev, newAccount: true }));
     try {
       const res = await fetch('/api/accounts', {
@@ -101,7 +100,16 @@ function App() {
         body: JSON.stringify(form),
       });
 
-      if (!res.ok) throw new Error(`Failed to add account: ${res.status}`);
+      if (res.status === 409) {
+        const conflict = await res.json().catch(() => ({}));
+        setAlert({ type: 'error', msg: conflict.error || 'API key already used by another account.' });
+        return;
+      }
+
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `Failed to add account: ${res.status}`);
+      }
 
       const accountName = form.name;
       setAlert({ type: 'success', msg: `Added account ${accountName}` });

@@ -119,6 +119,26 @@ async function removeAccount(accountName) {
   return result.rowCount > 0;
 }
 
+async function findAccountByApiKey(apiKey) {
+  if (!apiKey) return null;
+
+  if (!DB_ENABLED) {
+    const data = loadAccountsFromFile();
+    for (const [name, storedKey] of Object.entries(data)) {
+      if (storedKey === apiKey) {
+        return name;
+      }
+    }
+    return null;
+  }
+
+  const result = await pool.query(
+    'SELECT account_name FROM accounts WHERE api_key = $1 LIMIT 1',
+    [apiKey]
+  );
+  return result.rows[0]?.account_name || null;
+}
+
 async function ensureAccountsTable() {
   if (!DB_ENABLED) return;
 
@@ -450,6 +470,13 @@ app.post('/api/accounts', async (req, res) => {
   if (!name || !key) return res.status(400).json({ error: 'Missing name or key' });
 
   try {
+    const existingAccountWithKey = await findAccountByApiKey(key);
+    if (existingAccountWithKey && existingAccountWithKey !== name) {
+      return res.status(409).json({
+        error: `API key already used by: ${existingAccountWithKey}`
+      });
+    }
+
     await upsertAccount(name, key);
     cache.delete(getCacheKey(name, 'datasources'));
     res.json({ success: true });
@@ -494,6 +521,13 @@ app.put('/api/accounts/:accountName', async (req, res) => {
       return res.status(404).json({ error: 'Account not found' });
     }
 
+    const duplicateOwner = await findAccountByApiKey(key);
+    if (duplicateOwner && duplicateOwner !== decodedAccountName) {
+      return res.status(409).json({
+        error: `API key already used by: ${duplicateOwner}`
+      });
+    }
+
     await upsertAccount(decodedAccountName, key);
 
     const dsKey = getCacheKey(decodedAccountName, 'datasources');
@@ -510,7 +544,7 @@ app.put('/api/accounts/:accountName', async (req, res) => {
 app.get('/api/accounts', async (req, res) => {
   try {
     const accounts = await loadAccountData();
-    res.json(accounts);
+    res.json({ accounts: Object.keys(accounts) });
   } catch (error) {
     console.error('Error loading accounts:', error.message);
     res.status(500).json({ error: 'Failed to load accounts' });
