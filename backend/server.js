@@ -25,6 +25,8 @@ const basicAuthMiddleware = basicAuth({
   unauthorizedResponse: () => 'Unauthorized: Please provide valid credentials'
 });
 
+app.use('/api/accounts', basicAuthMiddleware);
+
 // Database configuration
 const DB_ENABLED = !!process.env.DATABASE_URL;
 let pool;
