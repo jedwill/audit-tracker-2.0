@@ -12,7 +12,17 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 const ACCOUNTS_FILE = path.join(__dirname, 'account_data.json');
 
-app.use(cors());
+const allowedOrigins = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map(origin => origin.trim())
+  .filter(Boolean);
+
+const corsOptions = {
+  origin: allowedOrigins.length ? allowedOrigins : true,
+  credentials: true
+};
+
+app.use(cors(corsOptions));
 app.use(express.json());
 
 // Basic Auth Middleware - only for non-API routes
@@ -154,6 +164,33 @@ async function ensureAccountsTable() {
   `);
 }
 
+async function ensureAuditMetricsTable() {
+  if (!DB_ENABLED) return;
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS audit_metrics (
+      account_name TEXT NOT NULL,
+      audit_id TEXT NOT NULL,
+      audit_title TEXT,
+      account_id TEXT,
+      total INTEGER,
+      setup INTEGER,
+      in_progress INTEGER,
+      under_review INTEGER,
+      complete INTEGER,
+      last_updated DATE,
+      synced_at TIMESTAMPTZ DEFAULT NOW(),
+      raw_counts JSONB,
+      PRIMARY KEY (account_name, audit_id)
+    )
+  `);
+
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_audit_metrics_account_sync
+      ON audit_metrics (account_name, synced_at DESC)
+  `);
+}
+
 async function migrateAccountsFromFile() {
   if (!DB_ENABLED || !fs.existsSync(ACCOUNTS_FILE)) return;
 
@@ -189,6 +226,25 @@ async function migrateAccountsFromFile() {
 // Cache for API responses (5 minute TTL)
 const cache = new Map();
 const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+const REQUEST_TIMEOUT_MS = parseInt(process.env.API_REQUEST_TIMEOUT || '15000', 10);
+const COMPONENT_TIMEOUT_MS = parseInt(process.env.COMPONENT_TIMEOUT || '15000', 10);
+const ACCOUNT_PROCESSING_BUDGET_MS = parseInt(process.env.ACCOUNT_PROCESSING_BUDGET || '60000', 10);
+const MAX_RETRIES = parseInt(process.env.API_MAX_RETRIES || '3', 10);
+const DEBUG_COUNTS = process.env.DEBUG_COMPONENT_COUNTS === 'true';
+const COMPONENT_BATCH_SIZE = Math.max(1, parseInt(process.env.COMPONENT_BATCH_SIZE || '1', 10));
+const PERSISTED_DATA_TTL_MINUTES = parseInt(process.env.PERSISTED_DATA_TTL_MINUTES || '60', 10);
+const PERSISTED_DATA_TTL_MS = PERSISTED_DATA_TTL_MINUTES > 0 ? PERSISTED_DATA_TTL_MINUTES * 60 * 1000 : 0;
+
+const STATUS_ALIASES = {
+  setup: ['setup', 'set_up', 'queued', 'ready', 'readytosetup'],
+  inprogress: ['inprogress', 'progress', 'working', 'started', 'inflight'],
+  underreview: ['underreview', 'review', 'awaitingreview', 'qa', 'qualityassurance'],
+  complete: ['complete', 'completed', 'done', 'finished', 'closed']
+};
+
+const TRUTHY_VALUES = new Set(['1', 'true', 'yes', 'y']);
+
+const parseForceRefresh = (value) => TRUTHY_VALUES.has((value || '').toString().toLowerCase());
 
 // Circuit breaker for API calls
 const circuitBreaker = new Map();
@@ -242,7 +298,7 @@ function recordSuccess(key) {
 }
 
 // Helper function to make API calls with aggressive timeout handling
-async function makeApiCall(url, headers, maxRetries = 1) {
+async function makeApiCall(url, headers, maxRetries = MAX_RETRIES) {
   const circuitKey = new URL(url).pathname;
 
   // Check circuit breaker
@@ -254,7 +310,7 @@ async function makeApiCall(url, headers, maxRetries = 1) {
     try {
       const response = await axios.get(url, {
         headers,
-        timeout: 3000 // Reduced to 3 seconds for faster failure
+        timeout: REQUEST_TIMEOUT_MS
       });
 
       // Record success
@@ -277,6 +333,181 @@ async function makeApiCall(url, headers, maxRetries = 1) {
 }
 
 // Helper function to fetch data for a single account
+const normalizeStatusKey = (value = '') =>
+  value.toString().toLowerCase().replace(/\s+/g, '');
+
+const getCanonicalStatus = (key) => {
+  if (!key) return null;
+  for (const [canonical, aliases] of Object.entries(STATUS_ALIASES)) {
+    if (canonical === key || aliases.includes(key)) {
+      return canonical;
+    }
+  }
+  return null;
+};
+
+function formatDate(value) {
+  if (!value) return '';
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toISOString().split('T')[0];
+}
+
+function formatTimestamp(value) {
+  if (!value) return '';
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toISOString();
+}
+
+function mapMetricRow(row) {
+  return {
+    account: row.account_name,
+    accountID: row.account_id,
+    auditID: row.audit_id,
+    auditTitle: row.audit_title,
+    total: row.total ?? 0,
+    setup: row.setup ?? 0,
+    inProgress: row.in_progress ?? 0,
+    underReview: row.under_review ?? 0,
+    complete: row.complete ?? 0,
+    lastUpdated: formatDate(row.last_updated),
+    syncedAt: formatTimestamp(row.synced_at)
+  };
+}
+
+function filterMetricsByDate(metrics, updatedAfter) {
+  if (!updatedAfter) return metrics;
+  const cutoff = updatedAfter.getTime();
+
+  return metrics.filter((metric) => {
+    if (!metric.lastUpdated) return false;
+    const time = Date.parse(metric.lastUpdated);
+    return !Number.isNaN(time) && time >= cutoff;
+  });
+}
+
+async function loadPersistedAuditData(accountName) {
+  if (!DB_ENABLED) {
+    return { rows: null, fresh: false, lastSynced: null };
+  }
+
+  const { rows } = await pool.query(
+    `SELECT account_name, account_id, audit_id, audit_title, total, setup, in_progress,
+            under_review, complete, last_updated, synced_at
+       FROM audit_metrics
+      WHERE account_name = $1`,
+    [accountName]
+  );
+
+  if (!rows.length) {
+    return { rows: null, fresh: false, lastSynced: null };
+  }
+
+  let latestSynced = null;
+  const mapped = rows.map((row) => {
+    const syncedAt = row.synced_at ? new Date(row.synced_at) : null;
+    if (syncedAt && (!latestSynced || syncedAt > latestSynced)) {
+      latestSynced = syncedAt;
+    }
+    return mapMetricRow(row);
+  });
+
+  const fresh =
+    PERSISTED_DATA_TTL_MS === 0
+      ? true
+      : latestSynced
+        ? Date.now() - latestSynced.getTime() <= PERSISTED_DATA_TTL_MS
+        : false;
+
+  return { rows: mapped, fresh, lastSynced: latestSynced };
+}
+
+async function saveAuditMetrics(accountName, metrics) {
+  if (!DB_ENABLED) return;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    await client.query('DELETE FROM audit_metrics WHERE account_name = $1', [accountName]);
+
+    if (metrics.length) {
+      const insertText = `
+        INSERT INTO audit_metrics (
+          account_name,
+          audit_id,
+          audit_title,
+          account_id,
+          total,
+          setup,
+          in_progress,
+          under_review,
+          complete,
+          last_updated,
+          synced_at,
+          raw_counts
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+        )
+        ON CONFLICT (account_name, audit_id)
+        DO UPDATE SET
+          audit_title = EXCLUDED.audit_title,
+          account_id = EXCLUDED.account_id,
+          total = EXCLUDED.total,
+          setup = EXCLUDED.setup,
+          in_progress = EXCLUDED.in_progress,
+          under_review = EXCLUDED.under_review,
+          complete = EXCLUDED.complete,
+          last_updated = EXCLUDED.last_updated,
+          synced_at = EXCLUDED.synced_at,
+          raw_counts = EXCLUDED.raw_counts
+      `;
+
+      for (const metric of metrics) {
+        const rawCounts = {
+          total: metric.total ?? 0,
+          setup: metric.setup ?? 0,
+          inProgress: metric.inProgress ?? 0,
+          underReview: metric.underReview ?? 0,
+          complete: metric.complete ?? 0
+        };
+
+        const sanitizedLastUpdated =
+          metric.lastUpdated &&
+          !['Skipped', 'Cached', ''].includes(metric.lastUpdated)
+            ? metric.lastUpdated
+            : null;
+
+        const syncedAtValue = metric.syncedAt || new Date().toISOString();
+
+        await client.query(insertText, [
+          accountName,
+          metric.auditID,
+          metric.auditTitle,
+          metric.accountID,
+          metric.total ?? 0,
+          metric.setup ?? 0,
+          metric.inProgress ?? 0,
+          metric.underReview ?? 0,
+          metric.complete ?? 0,
+          sanitizedLastUpdated,
+          syncedAtValue,
+          rawCounts
+        ]);
+      }
+    }
+
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error(`Failed to persist metrics for ${accountName}:`, error.message);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function fetchAccountData(accountName, apiKey) {
   try {
     // Check cache for datasources
@@ -293,10 +524,11 @@ async function fetchAccountData(accountName, apiKey) {
     }
 
     // Process datasources with aggressive timeout handling
-    const batchSize = 2; // Reduced batch size for better control
+    const batchSize = COMPONENT_BATCH_SIZE;
     const results = [];
-    const maxProcessingTime = 15000; // Maximum 15 seconds total per account
+    const maxProcessingTime = ACCOUNT_PROCESSING_BUDGET_MS;
     const startTime = Date.now();
+    const syncTimestamp = new Date().toISOString();
 
     for (let i = 0; i < datasources.length; i += batchSize) {
       // Check if we've exceeded max processing time
@@ -311,53 +543,181 @@ async function fetchAccountData(accountName, apiKey) {
         try {
           // Check cache for component progress
           const compKey = getCacheKey(accountName, `components:${ds.id}`);
-          let components = getCachedData(compKey);
+          const cachedComponentData = getCachedData(compKey);
 
-          if (!components) {
-            // Use Promise.race to enforce a hard timeout per datasource
-            const timeoutPromise = new Promise((_, reject) =>
-              setTimeout(() => reject(new Error('Hard timeout exceeded')), 4000)
-            );
+          const baseCounts = {
+            setup: 0,
+            inprogress: 0,
+            underreview: 0,
+            complete: 0
+          };
 
-            const apiPromise = makeApiCall(`https://arc.tpgi.com/api/v1/components/${ds.id}/component-progress`, {
-              'api-key': apiKey,
-              accept: 'application/json'
-            });
+          let components = [];
+          let fallbackCounts = { ...baseCounts };
 
-            const compRes = await Promise.race([apiPromise, timeoutPromise]);
-            components = Array.isArray(compRes.data) ? compRes.data : compRes.data.components || [];
-            setCachedData(compKey, components);
+          if (cachedComponentData) {
+            if (Array.isArray(cachedComponentData)) {
+              components = cachedComponentData;
+            } else {
+              components = Array.isArray(cachedComponentData.components)
+                ? cachedComponentData.components
+                : [];
+              fallbackCounts = {
+                ...fallbackCounts,
+                ...(cachedComponentData.fallbackCounts || {})
+              };
+            }
           }
 
-          const countByStatus = (status) => components.filter(c => c.componentStatus === status).length;
+          let compRes = null;
+
+          if (!cachedComponentData || (!components.length && Object.values(fallbackCounts).every((v) => v === 0))) {
+            // Use Promise.race to enforce a hard timeout per datasource
+            const timeoutPromise = new Promise((_, reject) =>
+              setTimeout(() => reject(new Error('Hard timeout exceeded')), COMPONENT_TIMEOUT_MS)
+            );
+
+            const apiPromise = makeApiCall(
+              `https://arc.tpgi.com/api/v1/components/${ds.id}/component-progress`,
+              {
+                'api-key': apiKey,
+                accept: 'application/json'
+              }
+            );
+
+            compRes = await Promise.race([apiPromise, timeoutPromise]);
+            components = Array.isArray(compRes.data) ? compRes.data : compRes.data.components || [];
+            if (DEBUG_COUNTS) {
+              console.log('Component response keys', {
+                account: accountName,
+                auditId: ds.id,
+                keys: compRes && compRes.data ? Object.keys(compRes.data) : null,
+                type: Array.isArray(compRes.data) ? 'array' : typeof compRes.data
+              });
+            }
+
+            const countsSource =
+              compRes.data?.componentStatusCounts ||
+              compRes.data?.statusCounts ||
+              compRes.data?.statusSummary ||
+              compRes.data?.counts ||
+              {};
+
+            for (const [key, value] of Object.entries(countsSource)) {
+              const canonical = getCanonicalStatus(normalizeStatusKey(key));
+              if (typeof value === 'number' && canonical) {
+                fallbackCounts[canonical] = value;
+              }
+            }
+
+            setCachedData(compKey, { components, fallbackCounts });
+          }
+
+          if (!components.length && Object.values(fallbackCounts).every((v) => v === 0)) {
+            const debugPayload = DEBUG_COUNTS
+              ? {
+                  account: accountName,
+                  auditId: ds.id,
+                  url: `https://arc.tpgi.com/api/v1/components/${ds.id}/component-progress`,
+                  fallbackKeys: fallbackCounts ? Object.keys(fallbackCounts) : [],
+                  cached: !!cachedComponentData
+                }
+              : null;
+            console.log('No component progress data received', debugPayload || ds.id);
+          }
+
+          const fallbackCountsSource =
+            Array.isArray(components) && components.length
+              ? null
+              : compRes?.data?.componentStatusCounts ||
+                compRes?.data?.statusCounts ||
+                compRes?.data?.statusSummary ||
+                compRes?.data?.counts ||
+                null;
+
+          if (fallbackCountsSource) {
+            for (const [key, value] of Object.entries(fallbackCountsSource)) {
+              const canonical = getCanonicalStatus(normalizeStatusKey(key));
+              if (typeof value === 'number' && canonical) {
+                fallbackCounts[canonical] = value;
+              }
+            }
+          }
+
+          const extractStatus = (component) => {
+            const candidates = [
+              component.componentStatus,
+              component.componentStatusTitle,
+              component.componentStatusName,
+              component.status,
+              component.statusName,
+              component.statusTitle,
+              component.progressStatus,
+              component.progressStatusTitle,
+              component.progressStatusName
+            ];
+
+            for (const value of candidates) {
+              const normalized = normalizeStatusKey(value);
+              const canonical = getCanonicalStatus(normalized);
+              if (canonical) return canonical;
+            }
+
+            return '';
+          };
+
+          const countByStatus = (status) => {
+            const target = getCanonicalStatus(normalizeStatusKey(status));
+            if (!target) return 0;
+
+            if (components.length) {
+              return components.filter((c) => extractStatus(c) === target).length;
+            }
+
+            return fallbackCounts[target] || 0;
+          };
+
+          const totalComponents = components.length
+            ? components.length
+            : Object.values(fallbackCounts).reduce((sum, count) => sum + count, 0);
+
+          if (!components.length && totalComponents === 0 && process.env.DEBUG_COMPONENT_COUNTS === 'true') {
+            console.log('Component data missing for datasource', {
+              account: accountName,
+              auditId: ds.id,
+              fallbackCounts,
+              cached: !!cachedComponentData
+            });
+          }
 
           return {
             account: accountName,
             accountID: ds.accountID,
             auditID: ds.id,
             auditTitle: ds.title,
-            total: components.length,
+            total: totalComponents,
             setup: countByStatus('Set Up'),
             inProgress: countByStatus('In Progress'),
             underReview: countByStatus('Under Review'),
             complete: countByStatus('Complete'),
-            lastUpdated: ds.updated?.split('T')[0] || ''
+            lastUpdated: ds.updated?.split('T')[0] || '',
+            syncedAt: syncTimestamp
           };
         } catch (e) {
           console.log(`Skipping slow datasource ${accountName}/${ds.id}: ${e.message}`);
-          // Return a placeholder for skipped datasources
+          // Return a placeholder with neutral values so the UI stays consistent
           return {
             account: accountName,
             accountID: ds.accountID || 'unknown',
             auditID: ds.id,
-            auditTitle: `${ds.title || 'Unknown Audit'} (Skipped - Slow Response)`,
+            auditTitle: ds.title || 'Unknown Audit',
             total: 0,
             setup: 0,
             inProgress: 0,
             underReview: 0,
             complete: 0,
-            lastUpdated: 'Skipped',
-            skipped: true
+            lastUpdated: ds.updated?.split('T')[0] || '',
+            syncedAt: syncTimestamp
           };
         }
       });
@@ -372,6 +732,51 @@ async function fetchAccountData(accountName, apiKey) {
   } catch (e) {
     console.error(`Failed to get datasources for ${accountName}: ${e.message}`);
     return []; // Return empty array for failed account
+  }
+}
+
+async function getAccountMetrics(accountName, apiKey, options = {}) {
+  const { forceRefresh = false, updatedAfter = null } = options;
+
+  let persisted = { rows: null, fresh: false, lastSynced: null };
+  if (!forceRefresh) {
+    persisted = await loadPersistedAuditData(accountName);
+    if (persisted.rows && persisted.fresh) {
+      const filteredPersisted = filterMetricsByDate(persisted.rows, updatedAfter);
+      return { data: filteredPersisted, source: 'db', lastSynced: persisted.lastSynced };
+    }
+  } else if (DB_ENABLED) {
+    persisted = await loadPersistedAuditData(accountName);
+  }
+
+  try {
+    const freshData = await fetchAccountData(accountName, apiKey);
+
+    if (DB_ENABLED) {
+      await saveAuditMetrics(accountName, freshData);
+    }
+
+    const filteredFresh = filterMetricsByDate(freshData, updatedAfter);
+
+    if (filteredFresh.length || !freshData.length) {
+      return { data: filteredFresh, source: 'api', lastSynced: new Date() };
+    }
+
+    if (persisted.rows) {
+      const filteredPersisted = filterMetricsByDate(persisted.rows, updatedAfter);
+      return { data: filteredPersisted, source: 'db-stale', lastSynced: persisted.lastSynced };
+    }
+
+    return { data: filteredFresh, source: 'api-empty', lastSynced: new Date() };
+  } catch (error) {
+    console.error(`Error fetching data for ${accountName}:`, error.message);
+
+    if (persisted.rows) {
+      const filteredPersisted = filterMetricsByDate(persisted.rows, updatedAfter);
+      return { data: filteredPersisted, source: 'db-stale', lastSynced: persisted.lastSynced, error };
+    }
+
+    throw error;
   }
 }
 
@@ -391,13 +796,19 @@ app.get('/api/data/:accountName', async (req, res) => {
       });
     }
 
-    try {
-      const results = await fetchAccountData(decodedAccountName, accountData[decodedAccountName]);
-      res.json(results);
-    } catch (e) {
-      console.error(`Error fetching data for ${decodedAccountName}:`, e.message);
-      res.status(500).json({ error: 'Failed to fetch audit data for account' });
-    }
+    const forceRefresh = parseForceRefresh(req.query.refresh);
+    const updatedAfter = req.query.updatedAfter
+      ? new Date(req.query.updatedAfter)
+      : null;
+
+    const options = {
+      forceRefresh,
+      updatedAfter: updatedAfter && !Number.isNaN(updatedAfter.getTime()) ? updatedAfter : null
+    };
+
+    const metrics = await getAccountMetrics(decodedAccountName, accountData[decodedAccountName], options);
+
+    res.json(metrics.data);
   } catch (error) {
     console.error('Error loading account list:', error.message);
     res.status(500).json({ error: 'Failed to load account list' });
@@ -406,59 +817,42 @@ app.get('/api/data/:accountName', async (req, res) => {
 
 // Get audit data with concurrent processing and global timeout
 app.get('/api/data', async (req, res) => {
+  const forceRefresh = parseForceRefresh(req.query.refresh);
+  const updatedAfter = req.query.updatedAfter
+    ? new Date(req.query.updatedAfter)
+    : null;
+  const filterDate =
+    updatedAfter && !Number.isNaN(updatedAfter.getTime()) ? updatedAfter : null;
+
   try {
     const accountData = await loadAccountData();
+    const entries = Object.entries(accountData);
 
-    // Global timeout for entire operation (20 seconds max)
-    const globalTimeout = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('Global timeout - operation taking too long')), 20000)
-    );
+    const accountPromises = entries.map(async ([name, apiKey]) => {
+      const metrics = await getAccountMetrics(name, apiKey, {
+        forceRefresh,
+        updatedAfter: filterDate
+      });
+      return metrics.data;
+    });
 
-    // Process all accounts concurrently using the helper function
-    const dataPromise = (async () => {
-      const accountPromises = Object.entries(accountData).map(([name, apiKey]) =>
-        fetchAccountData(name, apiKey)
-      );
+    const allResults = await Promise.all(accountPromises);
+    res.json(allResults.flat());
+  } catch (error) {
+    console.error('Error in /api/data:', error.message);
 
-      const allAccountResults = await Promise.all(accountPromises);
-      return allAccountResults.flat(); // Flatten the nested arrays
-    })();
-
-    const allRows = await Promise.race([dataPromise, globalTimeout]);
-    res.json(allRows);
-  } catch (e) {
-    console.error('Error in /api/data:', e.message);
-
-    // If it's a timeout, return partial data from cache
-    if (e.message.includes('timeout')) {
-      console.log('Returning cached data due to timeout');
-      const cachedRows = [];
-
-      // Attempt to load accounts to inspect cached entries. If this fails, fall through to generic error.
+    if (DB_ENABLED) {
       try {
         const accountData = await loadAccountData();
-        for (const [accountName] of Object.entries(accountData)) {
-          const dsKey = getCacheKey(accountName, 'datasources');
-          const cachedDatasources = getCachedData(dsKey);
-          if (cachedDatasources) {
-            cachedRows.push({
-              account: accountName,
-              accountID: 'cached',
-              auditID: 'cached',
-              auditTitle: 'Cached Data (API Slow)',
-              total: cachedDatasources.length,
-              setup: 0,
-              inProgress: 0,
-              underReview: 0,
-              complete: 0,
-              lastUpdated: 'Cached',
-              cached: true
-            });
-          }
-        }
-        return res.json(cachedRows);
-      } catch {
-        // fall through to generic error below
+        const fallbackPromises = Object.keys(accountData).map(async (name) => {
+          const persisted = await loadPersistedAuditData(name);
+          const rows = persisted.rows || [];
+          return filterMetricsByDate(rows, filterDate);
+        });
+        const fallbackResults = await Promise.all(fallbackPromises);
+        return res.json(fallbackResults.flat());
+      } catch (fallbackError) {
+        console.error('Failed to load persisted audit data:', fallbackError.message);
       }
     }
 
@@ -593,6 +987,7 @@ async function initDatabase() {
 
   try {
     await ensureAccountsTable();
+    await ensureAuditMetricsTable();
     await migrateAccountsFromFile();
   } catch (error) {
     console.error('Database initialization failed:', error.message);
